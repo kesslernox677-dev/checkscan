@@ -1,0 +1,397 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const app = $('#app');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const settings = {
+  get digits() { return +localStorage.getItem('digits') || 10; },
+  get auto() { return localStorage.getItem('auto') !== 'off'; },
+  get pin() { return localStorage.getItem('pin') || ''; }
+};
+
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'on';
+  clearTimeout(t.timer); t.timer = setTimeout(() => t.className = '', 3500);
+}
+
+/* ---------- storage (IndexedDB, on this phone only) ---------- */
+let dbp;
+const db = () => dbp ||= new Promise((ok, no) => {
+  const r = indexedDB.open('checkscan', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('checks', { keyPath: 'id', autoIncrement: true });
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+async function tx(mode, fn) {
+  const d = await db();
+  return new Promise((ok, no) => {
+    const t = d.transaction('checks', mode), req = fn(t.objectStore('checks'));
+    t.oncomplete = () => ok(req.result); t.onerror = t.onabort = () => no(t.error);
+  });
+}
+const allChecks = async () => (await tx('readonly', s => s.getAll())).reverse();
+const fileName = c => c.number + (c.copy > 1 ? '_' + c.copy : '') + '.jpg';
+const asFile = c => new File([c.blob], fileName(c), { type: 'image/jpeg' });
+
+/* ---------- libraries ---------- */
+let cvReady;
+function loadCV() {
+  return cvReady ||= new Promise((ok, no) => {
+    const s = document.createElement('script');
+    s.src = 'vendor/opencv.js';
+    s.onerror = () => { cvReady = null; no(new Error('Cannot load the crop tool')); };
+    s.onload = () => {
+      // cv may be a promise-like module; poll until Mat exists
+      const wait = () => {
+        if (window.cv && window.cv.Mat) return ok(true);
+        if (window.cv instanceof Promise) return window.cv.then(m => { window.cv = m; ok(true); });
+        setTimeout(wait, 50);
+      };
+      wait();
+    };
+    document.head.appendChild(s);
+  });
+}
+let ocrP;
+function ocrWorker() {
+  const base = new URL('vendor/', location.href).href;
+  return ocrP ||= Tesseract.createWorker('eng', 1, {
+    workerPath: base + 'worker.min.js', corePath: base + 'core', langPath: base + 'lang'
+  }).catch(e => { ocrP = null; throw e; });
+}
+
+/* ---------- image helpers ---------- */
+function canvasOf(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+function fit(src, sw, sh, max) {
+  const k = Math.min(1, max / Math.max(sw, sh));
+  const c = canvasOf(Math.round(sw * k), Math.round(sh * k));
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+const fullFrame = c => [[0, 0], [c.width, 0], [c.width, c.height], [0, c.height]];
+const order = p => {
+  const s = [...p].sort((a, b) => (a[0] + a[1]) - (b[0] + b[1]));
+  const d = [...p].sort((a, b) => (a[1] - a[0]) - (b[1] - b[0]));
+  return [s[0], d[0], s[3], d[3]]; // top-left, top-right, bottom-right, bottom-left
+};
+
+/* find the 4 corners of the check, or null */
+function findCorners(canvas) {
+  const small = fit(canvas, canvas.width, canvas.height, 600), k = canvas.width / small.width;
+  const src = cv.imread(small), gray = new cv.Mat(), edges = new cv.Mat();
+  const list = new cv.MatVector(), hier = new cv.Mat(), kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+  let best = null, bestArea = small.width * small.height * 0.15;
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+    cv.Canny(gray, edges, 50, 150);
+    cv.dilate(edges, edges, kernel);
+    cv.findContours(edges, list, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    for (let i = 0; i < list.size(); i++) {
+      const c = list.get(i), a = new cv.Mat();
+      cv.approxPolyDP(c, a, 0.02 * cv.arcLength(c, true), true);
+      const area = Math.abs(cv.contourArea(a));
+      if (a.rows === 4 && area > bestArea && cv.isContourConvex(a)) {
+        bestArea = area;
+        best = order([0, 1, 2, 3].map(j => [a.data32S[j * 2] * k, a.data32S[j * 2 + 1] * k]));
+      }
+      c.delete(); a.delete();
+    }
+  } finally { [src, gray, edges, list, hier, kernel].forEach(m => m.delete()); }
+  return best;
+}
+
+/* straighten the whole check. Nothing inside it is cut. */
+function warp(canvas, q) {
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const w = Math.round(Math.max(len(q[0], q[1]), len(q[3], q[2])));
+  const h = Math.round(Math.max(len(q[0], q[3]), len(q[1], q[2])));
+  const src = cv.imread(canvas), dst = new cv.Mat();
+  const from = cv.matFromArray(4, 1, cv.CV_32FC2, q.flat());
+  const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+  const m = cv.getPerspectiveTransform(from, to);
+  cv.warpPerspective(src, dst, m, new cv.Size(w, h), cv.INTER_CUBIC);
+  const out = canvasOf(w, h); cv.imshow(out, dst);
+  [src, dst, from, to, m].forEach(x => x.delete());
+  return out;
+}
+
+/* ---------- reading the check number ---------- */
+function region(c, width, x, y, w, h) {
+  const out = canvasOf(width, Math.round(width * (c.height * h) / (c.width * w)));
+  const g = out.getContext('2d');
+  g.filter = 'grayscale(1)';
+  g.drawImage(c, c.width * x, c.height * y, c.width * w, c.height * h, 0, 0, out.width, out.height);
+  return out;
+}
+async function readNumber(check) {
+  const worker = await ocrWorker(), n = settings.digits;
+  await worker.setParameters({ tessedit_char_whitelist: '0123456789 ', tessedit_pageseg_mode: '11' });
+  const votes = new Map();
+  const read = async (r, width) => {
+    const text = (await worker.recognize(region(check, width, ...r))).data.text;
+    const found = text.split('\n').flatMap(l => l.match(/\d+/g) || []).filter(x => x.length === n);
+    new Set(found).forEach(x => votes.set(x, (votes.get(x) || 0) + 1));
+  };
+  const best = () => [...votes].sort((a, b) => b[1] - a[1])[0] || ['', 0];
+  // printed number at the top right. Small areas first so the date is left out.
+  for (const r of [[.68, .05, .17, .09], [.65, .04, .25, .1], [.6, .02, .4, .12]]) await read(r, 900);
+  // other bank layouts: look at a wider area only if nothing was found
+  if (!votes.size) for (const r of [[.55, 0, .45, .24], [.5, 0, .5, .35]]) await read(r, 1600);
+  const [number, count] = best();
+  return { number, match: count >= 2 && votes.size === 1 };
+}
+
+/* ---------- screens ---------- */
+let stopCamera = () => {};
+function show(html, tab) {
+  stopCamera(); stopCamera = () => {};
+  const tabs = [['home', 'Dashboard'], ['list', 'Checks'], ['settings', 'Settings']];
+  app.innerHTML = `<div class="screen">${html}</div>` + (tab ? `<nav class="tabs">${tabs.map(([id, label]) =>
+    `<button data-tab="${id}" ${id === tab ? 'aria-current="page"' : ''}>${label}</button>`).join('')}</nav>` : '');
+  app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => ({ home, list, settings: prefs }[b.dataset.tab])());
+  scrollTo(0, 0);
+}
+let urls = [];
+const urlFor = blob => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
+const freeUrls = () => { urls.forEach(URL.revokeObjectURL); urls = []; };
+const when = t => new Date(t).toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const rowHtml = c => `<button class="row" data-id="${c.id}"><img alt="" src="${urlFor(c.blob)}"><b>${esc(c.number)}${c.copy > 1 ? '_' + c.copy : ''}</b><small>${when(c.at)}</small></button>`;
+const bindRows = rows => app.querySelectorAll('.row[data-id]').forEach(b => b.onclick = () => detail(rows.find(c => c.id === +b.dataset.id)));
+
+async function home() {
+  freeUrls();
+  const rows = await allChecks(), now = new Date();
+  const today = rows.filter(c => new Date(c.at).toDateString() === now.toDateString()).length;
+  const month = rows.filter(c => { const d = new Date(c.at); return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); }).length;
+  const waiting = rows.filter(c => !c.sent).length;
+  show(`<h1>CheckScan</h1>
+    <div class="stats">${[[today, 'Scanned today'], [month, 'This month'], [rows.length, 'Total saved'], [waiting, 'Not yet exported']]
+      .map(([n, l]) => `<div class="stat"><b>${n}</b><span>${l}</span></div>`).join('')}</div>
+    <h2>Latest scans</h2>${rows.slice(0, 4).map(rowHtml).join('') || '<p class="note">No checks yet. Tap Scan check to add your first one.</p>'}
+    <div class="foot"><button class="primary" id="scan">Scan check</button>
+    <input type="file" accept="image/*" id="pick" hidden><button class="link" id="import">Use a photo from phone</button></div>`, 'home');
+  bindRows(rows);
+  $('#scan').onclick = scan;
+  $('#import').onclick = () => $('#pick').click();
+  $('#pick').onchange = async e => {
+    try {
+      const bmp = await createImageBitmap(e.target.files[0]);
+      crop(fit(bmp, bmp.width, bmp.height, 2400));
+    } catch { toast('Cannot open that photo'); }
+  };
+}
+
+async function list() {
+  freeUrls();
+  const rows = await allChecks();
+  let picking = false; const chosen = new Set();
+  show(`<div class="bar"><h1>Checks</h1><button class="link" id="select">Select</button></div>
+    <input class="field" id="find" inputmode="numeric" placeholder="Find a check number" aria-label="Find a check number">
+    <div id="rows"></div><div class="foot" id="actions" hidden>
+    <button class="primary" id="share">Share as file</button>
+    <button class="secondary" id="save">Save JPEG to phone</button>
+    <button class="secondary" id="zip">Save as one ZIP</button>
+    <button class="secondary danger" id="del">Delete</button></div>`, 'list');
+  const visible = () => rows.filter(c => c.number.includes($('#find').value.trim()));
+  const picked = () => rows.filter(c => chosen.has(c.id));
+  const draw = () => {
+    const v = visible();
+    $('#rows').innerHTML = !v.length ? '<p class="note">No checks found.</p>' : picking
+      ? `<button class="link" id="all">Select all</button>` + v.map(c => `<label class="row"><input type="checkbox" value="${c.id}" ${chosen.has(c.id) ? 'checked' : ''}><b>${esc(fileName(c))}</b><small>${when(c.at)}</small></label>`).join('')
+      : v.map(rowHtml).join('');
+    if (!picking) return bindRows(rows);
+    $('#rows').querySelectorAll('input').forEach(i => i.onchange = () => { i.checked ? chosen.add(+i.value) : chosen.delete(+i.value); update(); });
+    if ($('#all')) $('#all').onclick = () => { v.forEach(c => chosen.add(c.id)); draw(); update(); };
+  };
+  const update = () => {
+    $('#actions').hidden = !picking;
+    $('#actions').querySelectorAll('button').forEach(b => b.disabled = !chosen.size);
+    $('#share').textContent = `Share ${chosen.size} as file`;
+  };
+  $('#select').onclick = () => { picking = !picking; chosen.clear(); $('#select').textContent = picking ? 'Cancel' : 'Select'; draw(); update(); };
+  $('#find').oninput = draw;
+  $('#share').onclick = () => share(picked());
+  $('#save').onclick = async () => { for (const c of picked()) { download(c.blob, fileName(c)); await new Promise(r => setTimeout(r, 350)); } await markSent(picked()); toast('Saved to Downloads. Check that all files are there.'); };
+  $('#zip').onclick = async () => {
+    const zip = new JSZip(); picked().forEach(c => zip.file(fileName(c), c.blob));
+    download(await zip.generateAsync({ type: 'blob' }), 'checks-' + new Date().toISOString().slice(0, 10) + '.zip');
+    await markSent(picked()); toast('ZIP saved to Downloads');
+  };
+  $('#del').onclick = async () => {
+    if (!confirm(`Delete ${chosen.size} check(s)? You cannot undo this.`)) return;
+    for (const id of chosen) await tx('readwrite', s => s.delete(id));
+    list();
+  };
+  draw();
+}
+
+function download(blob, name) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function markSent(rows) { for (const c of rows) { c.sent = true; await tx('readwrite', s => s.put(c)); } }
+async function share(rows) {
+  const files = rows.map(asFile);
+  if (!navigator.canShare || !navigator.canShare({ files }))
+    return toast('This phone cannot share these together. Select fewer, or use Save.');
+  try { await navigator.share({ files }); await markSent(rows); }
+  catch (e) { if (e.name !== 'AbortError') toast('Sharing failed. Try fewer files.'); }
+}
+
+function detail(c) {
+  show(`<div class="bar"><button class="link" id="back">Back</button></div>
+    <h1>${esc(c.number)}</h1><img class="photo" alt="Check ${esc(c.number)}" src="${urlFor(c.blob)}">
+    <p class="note">${esc(fileName(c))} · ${when(c.at)}</p>
+    <div class="foot"><button class="primary" id="share">Share as file</button>
+    <button class="secondary" id="save">Save JPEG to phone</button></div>`);
+  $('#back').onclick = list;
+  $('#share').onclick = () => share([c]);
+  $('#save').onclick = async () => { download(c.blob, fileName(c)); await markSent([c]); toast('Saved to Downloads'); };
+}
+
+async function scan() {
+  show(`<div class="camera"><div class="bar"><button class="link" id="close">Close</button><b>Scan check</b><button class="link" id="light">Light</button></div>
+    <div class="view"><video id="v" autoplay muted playsinline></video><canvas id="o"></canvas></div>
+    <div class="controls"><p id="hint">Starting camera…</p><button class="shutter" id="shot" aria-label="Take photo"></button></div></div>`);
+  let stream, timer, done = false;
+  stopCamera = () => { done = true; clearTimeout(timer); stream && stream.getTracks().forEach(t => t.stop()); };
+  $('#close').onclick = home;
+  const v = $('#v'), o = $('#o'), hint = $('#hint');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 2560 }, height: { ideal: 1440 } }, audio: false });
+  } catch { hint.textContent = 'Camera is blocked. Allow camera access, or use a photo from phone.'; return; }
+  if (done) return stream.getTracks().forEach(t => t.stop());
+  v.srcObject = stream;
+  let torch = false;
+  $('#light').onclick = async () => {
+    try { torch = !torch; await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch }] }); }
+    catch { toast('Light is not available on this phone'); }
+  };
+  const grab = () => { const c = canvasOf(v.videoWidth, v.videoHeight); c.getContext('2d').drawImage(v, 0, 0); return c; };
+  const take = () => { if (!v.videoWidth) return; const shot = grab(); stopCamera(); crop(shot); };
+  $('#shot').onclick = take;
+  try { await loadCV(); } catch { hint.textContent = 'Tap the button to take a photo'; return; }
+  let last = null, steady = 0;
+  const loop = () => {
+    if (done) return;
+    if (v.videoWidth) {
+      const frame = fit(v, v.videoWidth, v.videoHeight, 600), q = findCorners(frame);
+      o.width = frame.width; o.height = frame.height;
+      const g = o.getContext('2d');
+      if (q) {
+        g.strokeStyle = '#5ee08a'; g.lineWidth = 4; g.beginPath();
+        q.forEach((p, i) => i ? g.lineTo(...p) : g.moveTo(...p)); g.closePath(); g.stroke();
+        steady = last && q.every((p, i) => Math.hypot(p[0] - last[i][0], p[1] - last[i][1]) < 10) ? steady + 1 : 0;
+        hint.textContent = settings.auto ? 'Hold still' : 'Check found. Tap the button.';
+        if (settings.auto && steady >= 5) return take();
+      } else { steady = 0; hint.textContent = 'Put one whole check on a dark table'; }
+      last = q;
+    }
+    timer = setTimeout(loop, 200);
+  };
+  loop();
+}
+
+/* adjust the 4 corners */
+async function crop(photo) {
+  show(`<p class="note">Opening photo…</p>`);
+  let q = fullFrame(photo), cvOk = false;
+  try { await loadCV(); cvOk = true; q = findCorners(photo) || q; } catch { toast('Auto crop is not available'); }
+  const W = photo.width, H = photo.height, r = Math.max(W, H) / 40;
+  show(`<div class="bar"><button class="link" id="back">Retake</button><button class="link" id="whole">Use whole photo</button></div>
+    <h1>Check the corners</h1><p class="note">Drag the dots so the whole check is inside.</p>
+    <div class="cropbox"><img alt="Photo of check" src="${photo.toDataURL('image/jpeg', .9)}">
+    <svg viewBox="0 0 ${W} ${H}"><polygon fill="rgba(94,224,138,.15)" stroke="#16a34a" stroke-width="${r / 4}"/>
+    ${[0, 1, 2, 3].map(i => `<circle data-i="${i}" r="${r}" fill="#fff" fill-opacity=".8" stroke="#14213d" stroke-width="${r / 4}"/>`).join('')}</svg></div>
+    <div class="foot"><button class="primary" id="next">Read check number</button></div>`);
+  const svg = $('.cropbox svg'), poly = svg.querySelector('polygon'), dots = [...svg.querySelectorAll('circle')];
+  const draw = () => { poly.setAttribute('points', q.join(' ')); dots.forEach((d, i) => { d.setAttribute('cx', q[i][0]); d.setAttribute('cy', q[i][1]); }); };
+  dots.forEach(d => {
+    d.onpointerdown = e => d.setPointerCapture(e.pointerId);
+    d.onpointermove = e => {
+      if (!d.hasPointerCapture(e.pointerId)) return;
+      const b = svg.getBoundingClientRect(), clamp = (n, m) => Math.max(0, Math.min(m, n));
+      q[d.dataset.i] = [clamp((e.clientX - b.left) / b.width * W, W), clamp((e.clientY - b.top) / b.height * H, H)];
+      draw();
+    };
+  });
+  draw();
+  $('#back').onclick = scan;
+  $('#whole').onclick = () => { q = fullFrame(photo); draw(); };
+  $('#next').onclick = async () => {
+    $('#next').disabled = true; $('#next').textContent = 'Reading…';
+    const check = cvOk ? warp(photo, q) : photo;
+    let result = { number: '', match: false };
+    try { result = await readNumber(check); } catch { toast('Could not read. Type the number.'); }
+    review(check, result, photo);
+  };
+}
+
+function review(check, result, photo) {
+  const n = settings.digits;
+  show(`<div class="bar"><button class="link" id="retake">Retake</button><button class="link" id="edit">Edit crop</button></div>
+    <img class="photo" alt="Cropped check" src="${check.toDataURL('image/jpeg', .9)}">
+    <h2><label for="no">Is this check number correct?</label></h2>
+    <input class="number" id="no" inputmode="numeric" maxlength="20" value="${esc(result.number)}">
+    <div class="verdict"><span>Automatic reading</span>${result.match ? '<span class="ok">Clear</span>' : '<span class="warn">Please check</span>'}</div>
+    <p class="note">Always compare with the photo. Tap the number to fix it.</p>
+    <div class="foot"><button class="primary" id="next">Save and scan next</button><button class="secondary" id="done">Save and finish</button></div>`);
+  $('#retake').onclick = scan;
+  $('#edit').onclick = () => crop(photo);
+  let saving = false;
+  const save = async then => {
+    const number = $('#no').value.trim();
+    if (!/^\d+$/.test(number)) return toast('Type the check number (digits only)');
+    if (number.length !== n && !confirm(`This number has ${number.length} digits, not ${n}. Save anyway?`)) return;
+    if (saving) return; saving = true;
+    try {
+      const blob = await new Promise(ok => check.toBlob(ok, 'image/jpeg', .92));
+      const copy = 1 + Math.max(0, ...(await allChecks()).filter(c => c.number === number).map(c => c.copy));
+      const rec = { number, copy, blob, at: Date.now(), sent: false };
+      await tx('readwrite', s => s.add(rec));
+      toast('Saved ' + fileName(rec)); then();
+    } catch { saving = false; toast('Not saved. Phone storage may be full.'); }
+  };
+  $('#next').onclick = () => save(scan);
+  $('#done').onclick = () => save(home);
+}
+
+const hash = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('checkscan:' + s)))].map(b => b.toString(16).padStart(2, '0')).join('');
+
+async function prefs() {
+  const est = await navigator.storage?.estimate?.();
+  show(`<h1>Settings</h1>
+    <h2><label for="digits">Digits in a check number</label></h2>
+    <input class="field" id="digits" type="number" min="4" max="20" value="${settings.digits}">
+    <label class="row"><input type="checkbox" id="auto" ${settings.auto ? 'checked' : ''}> Take photo automatically</label>
+    <h2><label for="pin">${settings.pin ? 'Change PIN' : 'Set a PIN lock'} (4 to 8 digits)</label></h2>
+    <input class="field" id="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
+    <button class="secondary" id="setpin">Save PIN</button>
+    ${settings.pin ? '<button class="link danger" id="nopin">Remove PIN</button>' : ''}
+    <p class="note">The PIN locks the app screen. It does not encrypt the files. Keep your phone locked too.</p>
+    <p class="note">${est ? `Storage used: ${(est.usage / 1048576).toFixed(0)} MB. ` : ''}Checks stay only on this phone. Clearing browser data deletes them, so export often.</p>`, 'settings');
+  $('#digits').onchange = e => { const d = +e.target.value; if (d >= 4 && d <= 20) localStorage.setItem('digits', d); };
+  $('#auto').onchange = e => localStorage.setItem('auto', e.target.checked ? 'on' : 'off');
+  $('#setpin').onclick = async () => {
+    const p = $('#pin').value;
+    if (!/^\d{4,8}$/.test(p)) return toast('Use 4 to 8 digits');
+    localStorage.setItem('pin', await hash(p)); toast('PIN saved'); prefs();
+  };
+  if ($('#nopin')) $('#nopin').onclick = () => { localStorage.removeItem('pin'); prefs(); };
+}
+
+function lock() {
+  show(`<h1>CheckScan</h1><h2><label for="pin">Enter PIN</label></h2>
+    <input class="number" id="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
+    <div class="foot"><button class="primary" id="go">Unlock</button></div>`);
+  $('#go').onclick = async () => (await hash($('#pin').value)) === settings.pin ? home() : toast('Wrong PIN');
+}
+
+/* ---------- start ---------- */
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+    if (!localStorage.getItem('offlineTold')) { toast('Ready to work offline'); localStorage.setItem('offlineTold', '1'); }
+  }).catch(() => toast('Offline setup failed. Open again with internet.'));
+}
+navigator.storage?.persist?.();
+settings.pin ? lock() : home();
