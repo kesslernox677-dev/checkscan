@@ -134,6 +134,25 @@ function region(c, width, x, y, w, h) {
   g.drawImage(c, c.width * x, c.height * y, c.width * w, c.height * h, 0, 0, out.width, out.height);
   return out;
 }
+/* gaussian blur done by hand because Safari ignores canvas filters */
+function soften(c, sigma) {
+  const g = c.getContext('2d'), img = g.getImageData(0, 0, c.width, c.height), d = img.data, W = c.width, H = c.height;
+  const r = Math.ceil(sigma * 2.5), k = Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * sigma * sigma)));
+  const sum = k.reduce((a, b) => a + b);
+  let a = new Float32Array(W * H), b = new Float32Array(W * H);
+  for (let i = 0; i < a.length; i++) a[i] = .299 * d[i * 4] + .587 * d[i * 4 + 1] + .114 * d[i * 4 + 2];
+  for (const [dx, dy] of [[1, 0], [0, 1]]) {
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let v = 0;
+      for (let i = -r; i <= r; i++) v += k[i + r] * a[Math.max(0, Math.min(H - 1, y + i * dy)) * W + Math.max(0, Math.min(W - 1, x + i * dx))];
+      b[y * W + x] = v / sum;
+    }
+    [a, b] = [b, a];
+  }
+  for (let i = 0; i < a.length; i++) d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = a[i];
+  g.putImageData(img, 0, 0);
+  return c;
+}
 function rotate(c, deg) {
   const side = deg % 180 !== 0, out = canvasOf(side ? c.height : c.width, side ? c.width : c.height);
   const g = out.getContext('2d');
@@ -141,6 +160,8 @@ function rotate(c, deg) {
   g.drawImage(c, -c.width / 2, -c.height / 2);
   return out;
 }
+// the set length, or a zero-padded 9 or 10 digit number (banks differ)
+const isLikely = x => x.length === settings.digits || /^00\d{7,8}$/.test(x);
 /* reads the number and turns a sideways or upside-down check upright */
 async function readNumber(photo) {
   const worker = await ocrWorker(), n = settings.digits;
@@ -162,16 +183,95 @@ async function readNumber(photo) {
                        [[[.55, 0, .45, .24], 1600], [[.45, 0, .55, .35], 1600]]]) {
     for (const t of tries) for (const [r, width] of areas) await read(t, r, width);
     const found = pick('votes');
-    if (found) return done(found, true);
+    if (found && done(found, true).match) return done(found, true);
+  }
+  // striped security digits: read softened copies and let them vote
+  for (const t of tries) {
+    const votes = new Map([...t.other, ...t.votes]);
+    for (const r of [[.6, .02, .3, .12], [.55, 0, .4, .16]]) for (const width of [500, 700]) for (const sigma of [1.3, 1.8]) {
+      const text = (await worker.recognize(soften(region(t.canvas, width, ...r), sigma))).data.text;
+      new Set(text.split(/\s+/).filter(x => /^\d+$/.test(x) && isLikely(x))).forEach(x => add(votes, x));
+    }
+    // a dropped digit is the usual mistake, so on a tie the longer number wins
+    const best = [...votes].filter(([x]) => isLikely(x)).sort((a, b) => score(b) + b[0].length / 100 - score(a) - a[0].length / 100)[0];
+    if (best) return done({ t, v: best }, false); // always "Please check" for this kind
   }
   // a different length than the setting: suggest it, marked "Please check"
   const other = pick('other');
   return other ? done(other, false) : { number: '', match: false, canvas: tries[0].canvas };
 }
 
+/* ---------- import: photos or a ZIP, one check at a time ---------- */
+let batch = null; // { items, i, saved, skipped: [] }
+const isImage = name => /\.(jpe?g|png|webp|bmp|gif)$/i.test(name);
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }); // _2 comes before _10
+
+/* images are only opened when their turn comes, so a big ZIP does not fill the phone's memory */
+async function listImages(files) {
+  const items = [];
+  for (const file of files) {
+    if (/\.zip$/i.test(file.name) || /zip/.test(file.type)) {
+      const zip = await JSZip.loadAsync(file);
+      items.push(...Object.values(zip.files)
+        .filter(f => !f.dir && isImage(f.name) && !/(^|\/)(__MACOSX\/|\.)/.test(f.name))
+        .map(f => ({ name: f.name.split('/').pop(), load: () => f.async('blob') })).sort(byName));
+    } else items.push({ name: file.name, load: async () => file });
+  }
+  return items;
+}
+const openPhoto = async blob => { const b = await createImageBitmap(blob); const c = fit(b, b.width, b.height, 2400); b.close(); return c; };
+
+/* an image already cut to the check (CamScanner) must not be cut again at an inner box */
+function cornersToUse(photo) {
+  const found = findCorners(photo);
+  const ratio = Math.max(photo.width, photo.height) / Math.min(photo.width, photo.height);
+  if (ratio <= 1.9 || ratio >= 3.6) return found;
+  const xs = (found || []).map(p => p[0]), ys = (found || []).map(p => p[1]);
+  const covered = found ? (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys)) / (photo.width * photo.height) : 0;
+  return covered > 0.8 ? found : fullFrame(photo);
+}
+
+async function importFiles(files) {
+  if (!files.length) return;
+  show('<p class="note">Opening files…</p>');
+  let items;
+  try { items = await listImages(files); } catch { home(); return toast('Cannot open that ZIP. It may be damaged or locked with a password.'); }
+  if (!items.length) { home(); return toast('No check images found in that file'); }
+  if (items.length === 1) {
+    try { return crop(await openPhoto(await items[0].load())); } catch { home(); return toast('Cannot open that photo'); }
+  }
+  batch = { items, i: 0, saved: 0, skipped: [] };
+  nextInBatch();
+}
+
+const progress = () => `Check ${batch.i + 1} of ${batch.items.length}`;
+async function nextInBatch() {
+  if (batch.i >= batch.items.length) return batchDone();
+  const item = batch.items[batch.i];
+  show(`<p class="note">${progress()}: reading ${esc(item.name)}…</p>`);
+  let photo;
+  try { photo = await openPhoto(await item.load()); } catch { toast('Cannot open ' + item.name); return skip(); }
+  let check = photo;
+  try { await loadCV(); const q = cornersToUse(photo); if (q) check = warp(photo, q); } catch { toast('Auto crop is not available'); }
+  readAndReview(check, photo);
+}
+function skip() { batch.skipped.push(batch.items[batch.i].name); batch.i++; nextInBatch(); }
+
+function batchDone() {
+  const { saved, skipped, items, i } = batch, left = items.length - i;
+  batch = null;
+  show(`<h1>${left ? 'Import stopped' : 'Import finished'}</h1>
+    <div class="stats">${[[saved, 'Saved'], [skipped.length + left, 'Not saved']].map(([n, l]) => `<div class="stat"><b>${n}</b><span>${l}</span></div>`).join('')}</div>
+    ${skipped.length ? `<h2>Skipped</h2><p class="note">${skipped.map(esc).join('<br>')}</p>` : ''}
+    <div class="foot"><button class="primary" id="see">See saved checks</button><button class="secondary" id="done">Back to dashboard</button></div>`);
+  $('#see').onclick = list;
+  $('#done').onclick = home;
+}
+
 /* ---------- screens ---------- */
 let stopCamera = () => {};
 function show(html, tab) {
+  if (tab) batch = null;
   stopCamera(); stopCamera = () => {};
   const tabs = [['home', 'Dashboard'], ['list', 'Checks'], ['settings', 'Settings']];
   app.innerHTML = `<div class="screen">${html}</div>` + (tab ? `<nav class="tabs">${tabs.map(([id, label]) =>
@@ -197,16 +297,12 @@ async function home() {
       .map(([n, l]) => `<div class="stat"><b>${n}</b><span>${l}</span></div>`).join('')}</div>
     <h2>Latest scans</h2>${rows.slice(0, 4).map(rowHtml).join('') || '<p class="note">No checks yet. Tap Scan check to add your first one.</p>'}
     <div class="foot"><button class="primary" id="scan">Scan check</button>
-    <input type="file" accept="image/*" id="pick" hidden><button class="link" id="import">Use a photo from phone</button></div>`, 'home');
+    <input type="file" accept="image/*,.zip,application/zip,application/x-zip-compressed" id="pick" multiple hidden>
+    <button class="secondary" id="import">Use photos or ZIP from phone</button></div>`, 'home');
   bindRows(rows);
   $('#scan').onclick = scan;
   $('#import').onclick = () => $('#pick').click();
-  $('#pick').onchange = async e => {
-    try {
-      const bmp = await createImageBitmap(e.target.files[0]);
-      crop(fit(bmp, bmp.width, bmp.height, 2400));
-    } catch { toast('Cannot open that photo'); }
-  };
+  $('#pick').onchange = e => importFiles([...e.target.files]);
 }
 
 async function list() {
@@ -279,6 +375,7 @@ function detail(c) {
 }
 
 async function scan() {
+  batch = null;
   show(`<div class="camera"><div class="bar"><button class="link" id="close">Close</button><b>Scan check</b><button class="link" id="light">Light</button></div>
     <div class="view"><video id="v" autoplay muted playsinline></video><canvas id="o"></canvas></div>
     <div class="controls"><p id="hint">Starting camera…</p><button class="shutter" id="shot" aria-label="Take photo"></button></div></div>`);
@@ -331,14 +428,14 @@ async function readAndReview(check, photo) {
 async function crop(photo, manual) {
   show(`<p class="note">Finding the check…</p>`);
   let q = fullFrame(photo), cvOk = false, found = null;
-  try { await loadCV(); cvOk = true; found = findCorners(photo); } catch { toast('Auto crop is not available'); }
+  try { await loadCV(); cvOk = true; found = cornersToUse(photo); } catch { toast('Auto crop is not available'); }
   if (found) q = found;
   if (found && !manual) {
     show(`<p class="note">Reading check number…</p>`);
     return readAndReview(warp(photo, q), photo);
   }
   const W = photo.width, H = photo.height, r = Math.max(W, H) / 40;
-  show(`<div class="bar"><button class="link" id="back">Retake</button><button class="link" id="whole">Use whole photo</button></div>
+  show(`<div class="bar"><button class="link" id="back">${batch ? 'Skip check' : 'Retake'}</button><button class="link" id="whole">Use whole photo</button></div>
     <h1>Check the corners</h1><p class="note">Drag the dots so the whole check is inside.</p>
     <div class="cropbox"><img alt="Photo of check" src="${photo.toDataURL('image/jpeg', .9)}">
     <svg viewBox="0 0 ${W} ${H}"><polygon fill="rgba(94,224,138,.15)" stroke="#16a34a" stroke-width="${r / 4}"/>
@@ -356,7 +453,7 @@ async function crop(photo, manual) {
     };
   });
   draw();
-  $('#back').onclick = scan;
+  $('#back').onclick = () => batch ? skip() : scan();
   $('#whole').onclick = () => { q = fullFrame(photo); draw(); };
   $('#next').onclick = async () => {
     $('#next').disabled = true; $('#next').textContent = 'Reading…';
@@ -366,21 +463,31 @@ async function crop(photo, manual) {
 
 function review(check, result, photo) {
   const n = settings.digits;
-  show(`<div class="bar"><button class="link" id="retake">Retake</button><button class="link" id="turn">Rotate</button><button class="link" id="edit">Edit crop</button></div>
+  show(`${batch ? `<div class="bar"><b>${progress()}</b><button class="link danger" id="stop">Stop</button></div>
+    <progress max="${batch.items.length}" value="${batch.i}" aria-label="Checks done"></progress>` : ''}
+    <div class="bar"><button class="link" id="retake">${batch ? 'Skip' : 'Retake'}</button><button class="link" id="turn">Rotate</button><button class="link" id="edit">Edit crop</button></div>
     <img class="photo" alt="Cropped check" src="${check.toDataURL('image/jpeg', .9)}">
     <h2><label for="no">Is this check number correct?</label></h2>
     <input class="number" id="no" inputmode="numeric" maxlength="20" value="${esc(result.number)}">
     <div class="verdict"><span>Automatic reading</span>${result.match ? '<span class="ok">Clear</span>' : '<span class="warn">Please check</span>'}</div>
+    <p class="warn" id="dup" role="status"></p>
     <p class="note">Always compare with the photo. Tap the number to fix it.</p>
-    <div class="foot"><button class="primary" id="next">Save and scan next</button><button class="secondary" id="done">Save and finish</button></div>`);
-  $('#retake').onclick = scan;
+    <div class="foot"><button class="primary" id="next">${!batch ? 'Save and scan next' : batch.i + 1 < batch.items.length ? 'Save and next check' : 'Save and finish'}</button>${batch ? '' : '<button class="secondary" id="done">Save and finish</button>'}</div>`);
+  $('#retake').onclick = () => batch ? skip() : scan();
+  if (batch) $('#stop').onclick = () => { if (confirm('Stop importing? Checks already saved stay saved.')) batchDone(); };
+  // importing the same ZIP twice is easy to do, so say when a number is already saved
+  const dup = async () => {
+    const number = $('#no').value.trim(), same = (await allChecks()).filter(c => c.number === number);
+    if ($('#no')?.value.trim() === number) $('#dup').textContent = same.length ? `Already saved on ${when(same[0].at)}. Saving again makes a copy.` : '';
+  };
+  $('#no').oninput = dup; dup();
   $('#edit').onclick = () => crop(photo, true);
   $('#turn').onclick = () => review(rotate(check, 90), { number: $('#no').value, match: false }, photo);
   let saving = false;
   const save = async then => {
     const number = $('#no').value.trim();
     if (!/^\d+$/.test(number)) return toast('Type the check number (digits only)');
-    if (number.length !== n && !confirm(`This number has ${number.length} digits, not ${n}. Save anyway?`)) return;
+    if (!isLikely(number) && !confirm(`This number has ${number.length} digits, not ${n}. Save anyway?`)) return;
     if (saving) return; saving = true;
     try {
       const blob = await new Promise(ok => check.toBlob(ok, 'image/jpeg', .92));
@@ -390,8 +497,8 @@ function review(check, result, photo) {
       toast('Saved ' + fileName(rec)); then();
     } catch { saving = false; toast('Not saved. Phone storage may be full.'); }
   };
-  $('#next').onclick = () => save(scan);
-  $('#done').onclick = () => save(home);
+  $('#next').onclick = () => save(batch ? () => { batch.saved++; batch.i++; nextInBatch(); } : scan);
+  if ($('#done')) $('#done').onclick = () => save(home);
 }
 
 const hash = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('checkscan:' + s)))].map(b => b.toString(16).padStart(2, '0')).join('');
