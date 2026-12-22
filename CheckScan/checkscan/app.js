@@ -3,7 +3,7 @@ const $ = s => document.querySelector(s);
 const app = $('#app');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const settings = {
-  get digits() { return +localStorage.getItem('digits') || 10; },
+  get digits() { return +localStorage.getItem('digits') || 9; },
   get auto() { return localStorage.getItem('auto') !== 'off'; },
   get pin() { return localStorage.getItem('pin') || ''; }
 };
@@ -134,22 +134,39 @@ function region(c, width, x, y, w, h) {
   g.drawImage(c, c.width * x, c.height * y, c.width * w, c.height * h, 0, 0, out.width, out.height);
   return out;
 }
-async function readNumber(check) {
+function rotate(c, deg) {
+  const side = deg % 180 !== 0, out = canvasOf(side ? c.height : c.width, side ? c.width : c.height);
+  const g = out.getContext('2d');
+  g.translate(out.width / 2, out.height / 2); g.rotate(deg * Math.PI / 180);
+  g.drawImage(c, -c.width / 2, -c.height / 2);
+  return out;
+}
+/* reads the number and turns a sideways or upside-down check upright */
+async function readNumber(photo) {
   const worker = await ocrWorker(), n = settings.digits;
-  await worker.setParameters({ tessedit_char_whitelist: '0123456789 ', tessedit_pageseg_mode: '11' });
-  const votes = new Map();
-  const read = async (r, width) => {
-    const text = (await worker.recognize(region(check, width, ...r))).data.text;
-    const found = text.split('\n').flatMap(l => l.match(/\d+/g) || []).filter(x => x.length === n);
-    new Set(found).forEach(x => votes.set(x, (votes.get(x) || 0) + 1));
+  await worker.setParameters({ tessedit_char_whitelist: '0123456789- ', tessedit_pageseg_mode: '11' });
+  const turns = photo.height > photo.width ? [270, 90] : [0, 180];
+  const tries = turns.map(deg => ({ canvas: deg ? rotate(photo, deg) : photo, votes: new Map(), other: new Map() }));
+  const add = (map, x) => map.set(x, (map.get(x) || 0) + 1);
+  const read = async (t, r, width) => {
+    const text = (await worker.recognize(region(t.canvas, width, ...r))).data.text;
+    const found = new Set(text.split(/\s+/).filter(x => /^\d+$/.test(x))); // hyphenated bank codes are skipped
+    found.forEach(x => { if (x.length === n) add(t.votes, x); else if (x.length >= 7 && x.length <= 12) add(t.other, x); });
   };
-  const best = () => [...votes].sort((a, b) => b[1] - a[1])[0] || ['', 0];
-  // printed number at the top right. Small areas first so the date is left out.
-  for (const r of [[.68, .05, .17, .09], [.65, .04, .25, .1], [.6, .02, .4, .12]]) await read(r, 900);
-  // other bank layouts: look at a wider area only if nothing was found
-  if (!votes.size) for (const r of [[.55, 0, .45, .24], [.5, 0, .5, .35]]) await read(r, 1600);
-  const [number, count] = best();
-  return { number, match: count >= 2 && votes.size === 1 };
+  // check numbers are zero-padded, which helps tell them apart from dates and bank codes
+  const score = ([number, count]) => count + (number.startsWith('00') ? 10 : 0);
+  const pick = key => tries.flatMap(t => [...t[key]].map(v => ({ t, v }))).sort((a, b) => score(b.v) - score(a.v))[0];
+  const done = ({ t, v: [number, count] }, sure) => ({ number, match: sure && count >= 2 && t.votes.size === 1, canvas: t.canvas });
+  // top right of each possible direction, then wider areas
+  for (const areas of [[[[.68, .05, .17, .09], 900], [[.6, .02, .3, .12], 900], [[.6, .02, .4, .12], 900]],
+                       [[[.55, 0, .45, .24], 1600], [[.45, 0, .55, .35], 1600]]]) {
+    for (const t of tries) for (const [r, width] of areas) await read(t, r, width);
+    const found = pick('votes');
+    if (found) return done(found, true);
+  }
+  // a different length than the setting: suggest it, marked "Please check"
+  const other = pick('other');
+  return other ? done(other, false) : { number: '', match: false, canvas: tries[0].canvas };
 }
 
 /* ---------- screens ---------- */
@@ -307,7 +324,7 @@ async function scan() {
 async function readAndReview(check, photo) {
   let result = { number: '', match: false };
   try { result = await readNumber(check); } catch { toast('Could not read. Type the number.'); }
-  review(check, result, photo);
+  review(result.canvas || check, result, photo);
 }
 
 /* crop automatically; show the 4 corners only if no check is found or the user asks */
@@ -349,7 +366,7 @@ async function crop(photo, manual) {
 
 function review(check, result, photo) {
   const n = settings.digits;
-  show(`<div class="bar"><button class="link" id="retake">Retake</button><button class="link" id="edit">Edit crop</button></div>
+  show(`<div class="bar"><button class="link" id="retake">Retake</button><button class="link" id="turn">Rotate</button><button class="link" id="edit">Edit crop</button></div>
     <img class="photo" alt="Cropped check" src="${check.toDataURL('image/jpeg', .9)}">
     <h2><label for="no">Is this check number correct?</label></h2>
     <input class="number" id="no" inputmode="numeric" maxlength="20" value="${esc(result.number)}">
@@ -358,6 +375,7 @@ function review(check, result, photo) {
     <div class="foot"><button class="primary" id="next">Save and scan next</button><button class="secondary" id="done">Save and finish</button></div>`);
   $('#retake').onclick = scan;
   $('#edit').onclick = () => crop(photo, true);
+  $('#turn').onclick = () => review(rotate(check, 90), { number: $('#no').value, match: false }, photo);
   let saving = false;
   const save = async then => {
     const number = $('#no').value.trim();
