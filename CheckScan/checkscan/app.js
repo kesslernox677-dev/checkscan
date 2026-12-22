@@ -76,26 +76,38 @@ const order = p => {
 /* find the 4 corners of the check, or null */
 function findCorners(canvas) {
   const small = fit(canvas, canvas.width, canvas.height, 600), k = canvas.width / small.width;
-  const src = cv.imread(small), gray = new cv.Mat(), edges = new cv.Mat();
-  const list = new cv.MatVector(), hier = new cv.Mat(), kernel = cv.Mat.ones(3, 3, cv.CV_8U);
-  let best = null, bestArea = small.width * small.height * 0.15;
+  const total = small.width * small.height;
+  const src = cv.imread(small), gray = new cv.Mat(), mask = new cv.Mat(), kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+  let best = null, bestArea = total * 0.12;
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const scan = () => {
+    const list = new cv.MatVector(), hier = new cv.Mat();
+    cv.findContours(mask, list, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    for (let i = 0; i < list.size(); i++) {
+      const c = list.get(i), hull = new cv.Mat(), a = new cv.Mat();
+      cv.convexHull(c, hull);
+      const round = cv.arcLength(hull, true), solid = Math.abs(cv.contourArea(hull));
+      for (const e of [0.02, 0.035, 0.05]) {
+        if (solid <= bestArea || solid > total * 0.98) break;
+        cv.approxPolyDP(hull, a, e * round, true);
+        if (a.rows !== 4) continue;
+        const q = order([0, 1, 2, 3].map(j => [a.data32S[j * 2], a.data32S[j * 2 + 1]]));
+        const w = (len(q[0], q[1]) + len(q[3], q[2])) / 2, h = (len(q[0], q[3]) + len(q[1], q[2])) / 2;
+        const ratio = Math.max(w, h) / Math.min(w, h), area = Math.abs(cv.contourArea(a));
+        // a check is a long rectangle: this skips doors, papers and screens
+        if (ratio > 1.9 && ratio < 3.6 && area > bestArea) { bestArea = area; best = q.map(([x, y]) => [x * k, y * k]); }
+        break;
+      }
+      c.delete(); hull.delete(); a.delete();
+    }
+    list.delete(); hier.delete();
+  };
   try {
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
     cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
-    cv.Canny(gray, edges, 50, 150);
-    cv.dilate(edges, edges, kernel);
-    cv.findContours(edges, list, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-    for (let i = 0; i < list.size(); i++) {
-      const c = list.get(i), a = new cv.Mat();
-      cv.approxPolyDP(c, a, 0.02 * cv.arcLength(c, true), true);
-      const area = Math.abs(cv.contourArea(a));
-      if (a.rows === 4 && area > bestArea && cv.isContourConvex(a)) {
-        bestArea = area;
-        best = order([0, 1, 2, 3].map(j => [a.data32S[j * 2] * k, a.data32S[j * 2 + 1] * k]));
-      }
-      c.delete(); a.delete();
-    }
-  } finally { [src, gray, edges, list, hier, kernel].forEach(m => m.delete()); }
+    cv.Canny(gray, mask, 40, 120); cv.dilate(mask, mask, kernel); scan();      // edges
+    cv.threshold(gray, mask, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU); scan(); // light check, darker table
+  } finally { [src, gray, mask, kernel].forEach(m => m.delete()); }
   return best;
 }
 
@@ -292,11 +304,22 @@ async function scan() {
   loop();
 }
 
-/* adjust the 4 corners */
-async function crop(photo) {
-  show(`<p class="note">Opening photo…</p>`);
-  let q = fullFrame(photo), cvOk = false;
-  try { await loadCV(); cvOk = true; q = findCorners(photo) || q; } catch { toast('Auto crop is not available'); }
+async function readAndReview(check, photo) {
+  let result = { number: '', match: false };
+  try { result = await readNumber(check); } catch { toast('Could not read. Type the number.'); }
+  review(check, result, photo);
+}
+
+/* crop automatically; show the 4 corners only if no check is found or the user asks */
+async function crop(photo, manual) {
+  show(`<p class="note">Finding the check…</p>`);
+  let q = fullFrame(photo), cvOk = false, found = null;
+  try { await loadCV(); cvOk = true; found = findCorners(photo); } catch { toast('Auto crop is not available'); }
+  if (found) q = found;
+  if (found && !manual) {
+    show(`<p class="note">Reading check number…</p>`);
+    return readAndReview(warp(photo, q), photo);
+  }
   const W = photo.width, H = photo.height, r = Math.max(W, H) / 40;
   show(`<div class="bar"><button class="link" id="back">Retake</button><button class="link" id="whole">Use whole photo</button></div>
     <h1>Check the corners</h1><p class="note">Drag the dots so the whole check is inside.</p>
@@ -320,10 +343,7 @@ async function crop(photo) {
   $('#whole').onclick = () => { q = fullFrame(photo); draw(); };
   $('#next').onclick = async () => {
     $('#next').disabled = true; $('#next').textContent = 'Reading…';
-    const check = cvOk ? warp(photo, q) : photo;
-    let result = { number: '', match: false };
-    try { result = await readNumber(check); } catch { toast('Could not read. Type the number.'); }
-    review(check, result, photo);
+    await readAndReview(cvOk ? warp(photo, q) : photo, photo);
   };
 }
 
@@ -337,7 +357,7 @@ function review(check, result, photo) {
     <p class="note">Always compare with the photo. Tap the number to fix it.</p>
     <div class="foot"><button class="primary" id="next">Save and scan next</button><button class="secondary" id="done">Save and finish</button></div>`);
   $('#retake').onclick = scan;
-  $('#edit').onclick = () => crop(photo);
+  $('#edit').onclick = () => crop(photo, true);
   let saving = false;
   const save = async then => {
     const number = $('#no').value.trim();

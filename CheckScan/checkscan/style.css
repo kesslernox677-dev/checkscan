@@ -38,8 +38,10 @@ button,input,select{font:inherit;color:inherit}
 .view video,.view canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .controls{text-align:center;padding:12px 20px calc(20px + env(safe-area-inset-bottom))}
 .shutter{width:78px;height:78px;border-radius:50%;background:#fff;border:6px solid #64748b;cursor:pointer}
-.cropbox{position:relative;touch-action:none;margin:8px 14px}
-.cropbox img{width:100%;display:block}
+.cropbox{position:relative;touch-action:none;width:fit-content;margin:8px auto}
+/* limit the height so tall phone photos never push the button off screen */
+.cropbox img{display:block;max-width:calc(min(100vw,560px) - 72px);max-height:calc(100dvh - 290px)}
+.cropbox~.foot{position:sticky;bottom:0;background:var(--paper);padding-bottom:calc(12px + env(safe-area-inset-bottom));z-index:2}
 .cropbox svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 #toast{position:fixed;left:50%;transform:translateX(-50%);top:12px;background:var(--ink);color:#fff;padding:12px 18px;border-radius:6px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:9;width:max-content;max-width:90vw;border:1px solid #fff}
 #toast.on{opacity:1}
